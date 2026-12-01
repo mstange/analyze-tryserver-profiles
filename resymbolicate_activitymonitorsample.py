@@ -1,11 +1,39 @@
 
+import argparse
 import os
+import sys
+import tempfile
+import urllib.request
 import symbolication
 from symbolicationRequest import SymbolicationRequest
 import re
 
-inputsample = open('/Users/mstange/Downloads/spindump and sample/Sample of Firefox 2025-01-29 2 firefox.txt', 'r')
-outputsample = open('/Users/mstange/Downloads/spindump and sample/Sample of Firefox 2025-01-29 2 firefox-symbolicated.txt', 'w')
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+parser = argparse.ArgumentParser(
+  description="Symbolicate Firefox frames in a macOS sample or spindump text file.")
+parser.add_argument("input", help="path or http(s) URL of the sample / spindump text file")
+parser.add_argument("-o", "--output",
+  help="output path, or '-' for stdout (default: <input>-symbolicated.txt, "
+       "or ./sample-symbolicated.txt for URLs)")
+args = parser.parse_args()
+
+if args.input.startswith(("http://", "https://")):
+  downloaded = tempfile.NamedTemporaryFile(prefix="sample-", suffix=".txt", delete=False)
+  with urllib.request.urlopen(args.input) as response:
+    downloaded.write(response.read())
+  downloaded.close()
+  input_path = downloaded.name
+  default_output = "sample-symbolicated.txt"
+else:
+  input_path = args.input
+  default_output = os.path.splitext(input_path)[0] + "-symbolicated.txt"
+
+output_path = args.output or default_output
+inputsample = open(input_path, 'r')
+outputsample = sys.stdout if output_path == "-" else open(output_path, 'w')
+
+gWarnedLibNames = set()
 
 gSymbolicationOptions = {
   # Trace-level logging (verbose)
@@ -28,11 +56,11 @@ gSymbolicationOptions = {
   # Note: App & OS names from requests are converted to all-uppercase internally
   "symbolPaths": {
     # Location of Firefox library symbols
-    "FIREFOX": os.path.join(os.getcwd(), "symbols_ffx"),
+    "FIREFOX": os.path.join(SCRIPT_DIR, "symbols_ffx"),
     # Location of Thunderbird library symbols
-    "THUNDERBIRD": os.path.join(os.getcwd(), "symbols_tbrd"),
+    "THUNDERBIRD": os.path.join(SCRIPT_DIR, "symbols_tbrd"),
     # Location of Windows library symbols
-    "WINDOWS": os.path.join(os.getcwd(), "symbols_os")
+    "WINDOWS": os.path.join(SCRIPT_DIR, "symbols_os")
   }
 }
 
@@ -82,7 +110,6 @@ def process_one_process():
       lib_name_to_module_index[lib_name] = module_index
       if match.group("lib_longname") != lib_name:
         lib_name_to_module_index[match.group("lib_longname")] = module_index
-        print("long name:", match.group("lib_longname"))
       modules.append([lib_name, convert_libid(match.group("lib_id"))])
       load_addresses.append(load_address)
     else:
@@ -115,8 +142,9 @@ def process_one_process():
       elif "lib_name" in d and d["lib_name"] in lib_name_to_module_index:
         module_index = lib_name_to_module_index[d["lib_name"]]
       else:
-        if "lib_name" in d:
-          print("Couldn't find lib name", d["lib_name"])
+        if "lib_name" in d and d["lib_name"] not in gWarnedLibNames:
+          gWarnedLibNames.add(d["lib_name"])
+          print("Couldn't find lib name", d["lib_name"], file=sys.stderr)
         continue
       if "absolute_frame_address" in d:
         absolute_frame_address = int(d["absolute_frame_address"], 0)
@@ -159,7 +187,7 @@ def process_one_process():
     m = get_normalized_match(line)
     if m:
       if symbolicated_stack[i][0:2] != "0x":
-        outputsample.write(m["before_symbol"] + symbolicated_stack[i] + " [%s]\n" % m["absolute_frame_address"])
+        outputsample.write(m["before_symbol"] + symbolicated_stack[i] + " [0x%x]\n" % m["absolute_frame_address"])
       else:
         outputsample.write(line)
       i = i + 1
@@ -173,4 +201,6 @@ while process_one_process():
   pass
 
 inputsample.close()
-outputsample.close()
+if outputsample is not sys.stdout:
+  outputsample.close()
+  print("Wrote", output_path, file=sys.stderr)
